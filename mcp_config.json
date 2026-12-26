@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "project_collab": {
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${PLUGIN_ROOT}/scripts/collab_mcp.ps1"
+      ]
+    }
+  }
+}

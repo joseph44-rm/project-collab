@@ -31,9 +31,14 @@ When a project workspace is opened, bundled lifecycle hooks (`SessionStart` and
 Git repos stay clean, unless `.agents/collab/.disabled` exists) and inject
 shared memory, open tasks, locks, and unread messages from sibling conversations.
 
-## CLI Helper
+## Tools & CLI Helper
 
-All hub operations run through:
+When the bundled `project_collab` MCP server is available, prefer its structured
+MCP tools (`collab_status`, `collab_register`, `collab_remember`,
+`collab_decide`, `collab_task`, `collab_lock`, `collab_message`,
+`collab_maintain`) for clean, quoting-safe operations.
+
+For shell invocation (and `peers` / `spawn`), all hub operations run through:
 
 ```powershell
 $collab = "$env:USERPROFILE\.gemini\config\plugins\project-collab\scripts\collab.ps1"

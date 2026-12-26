@@ -2,6 +2,7 @@
 $pluginDir = Split-Path -Parent $PSScriptRoot
 $collab = Join-Path $pluginDir "scripts\collab.ps1"
 $hook = Join-Path $pluginDir "scripts\hook.ps1"
+$mcpScript = Join-Path $pluginDir "scripts\collab_mcp.ps1"
 $testProj = Join-Path ([System.IO.Path]::GetTempPath()) ("project-collab-smoke-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 
 function Assert-True($cond, $msg) {
@@ -40,15 +41,17 @@ try {
   $hj = Get-Content -Raw -Encoding UTF8 (Join-Path $pluginDir "hooks.json") | ConvertFrom-Json
   Assert-True ($null -ne $hj."project-collab-sync".SessionStart) "hooks.json SessionStart"
   Assert-True ($null -ne $hj."project-collab-sync".PreInvocation) "hooks.json PreInvocation"
+  $mj = Get-Content -Raw -Encoding UTF8 (Join-Path $pluginDir "mcp_config.json") | ConvertFrom-Json
+  Assert-True ($null -ne $mj.mcpServers.project_collab) "mcp_config.json project_collab"
 
-  foreach ($psFile in @($collab, $hook, $PSCommandPath)) {
+  foreach ($psFile in @($collab, $hook, $mcpScript, $PSCommandPath)) {
     $tokens = $null
     $parseErrors = $null
     [System.Management.Automation.Language.Parser]::ParseFile($psFile, [ref]$tokens, [ref]$parseErrors) | Out-Null
     Assert-True ($parseErrors.Count -eq 0) "Syntax error in ${psFile}: $($parseErrors -join '; ')"
   }
 
-  foreach ($jsonFile in @((Join-Path $pluginDir "plugin.json"), (Join-Path $pluginDir "hooks.json"))) {
+  foreach ($jsonFile in @((Join-Path $pluginDir "plugin.json"), (Join-Path $pluginDir "hooks.json"), (Join-Path $pluginDir "mcp_config.json"))) {
     $rawBytes = [System.IO.File]::ReadAllBytes($jsonFile)
     $hasBom = ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF)
     Assert-True (-not $hasBom) "JSON file must not have UTF-8 BOM: $jsonFile"
@@ -173,6 +176,39 @@ try {
   $resInc = Invoke-Hook @{ conversationId = "conv-dddd4444"; workspacePaths = @($testProj); hookEventName = "PreInvocation"; invocationNum = 0 }
   $msgInc = $resInc.injectSteps[0].systemMessage.systemMessage
   Assert-True ($msgInc -match "增量字节读取验证消息") "PreInvocation should read newly appended message via byte offset"
+
+  Write-Output "10. Testing MCP server stdio JSON-RPC..."
+  $rpcReqs = @(
+    (@{ jsonrpc = "2.0"; id = 1; method = "initialize"; params = @{ protocolVersion = "2025-03-26" } } | ConvertTo-Json -Compress),
+    (@{ jsonrpc = "2.0"; id = 2; method = "tools/list" } | ConvertTo-Json -Compress),
+    (@{ jsonrpc = "2.0"; id = 3; method = "tools/call"; params = @{ name = "collab_remember"; arguments = @{ text = "MCP服务器验证记忆"; workspaceRoot = $testProj; conversationId = "conv-mcp1" } } } | ConvertTo-Json -Compress -Depth 5),
+    (@{ jsonrpc = "2.0"; id = 4; method = "tools/call"; params = @{ name = "collab_lock"; arguments = @{ action = "claim"; paths = "mcp-file.ts"; reason = "MCP测试"; workspaceRoot = $testProj; conversationId = "conv-mcp1" } } } | ConvertTo-Json -Compress -Depth 5),
+    (@{ jsonrpc = "2.0"; id = 5; method = "tools/call"; params = @{ name = "collab_lock"; arguments = @{ action = "claim"; paths = "mcp-file.ts"; workspaceRoot = $testProj; conversationId = "conv-mcp2" } } } | ConvertTo-Json -Compress -Depth 5),
+    (@{ jsonrpc = "2.0"; id = 6; method = "tools/call"; params = @{ name = "collab_status"; arguments = @{ workspaceRoot = $testProj; conversationId = "conv-mcp1" } } } | ConvertTo-Json -Compress -Depth 5)
+  ) -join "`n"
+  $psiMcp = New-Object System.Diagnostics.ProcessStartInfo
+  $psiMcp.FileName = "powershell.exe"
+  $psiMcp.Arguments = "-NoProfile -NonInteractive -InputFormat Text -ExecutionPolicy Bypass -File `"$mcpScript`""
+  $psiMcp.RedirectStandardInput = $true
+  $psiMcp.RedirectStandardOutput = $true
+  $psiMcp.RedirectStandardError = $true
+  $psiMcp.UseShellExecute = $false
+  $psiMcp.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+  $pMcp = [System.Diagnostics.Process]::Start($psiMcp)
+  $mcpBytes = ([System.Text.UTF8Encoding]::new($false)).GetBytes($rpcReqs + "`n")
+  $pMcp.StandardInput.BaseStream.Write($mcpBytes, 0, $mcpBytes.Length)
+  $pMcp.StandardInput.BaseStream.Flush()
+  $pMcp.StandardInput.Close()
+  $mcpOut = $pMcp.StandardOutput.ReadToEnd()
+  $mcpErr = $pMcp.StandardError.ReadToEnd()
+  $pMcp.WaitForExit()
+  Assert-True ($pMcp.ExitCode -eq 0) "MCP server exited $($pMcp.ExitCode): $mcpErr"
+  $rpcResps = @($mcpOut -split "\r?\n" | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+  Assert-True ($rpcResps.Count -eq 6) "Expected 6 MCP responses, got $($rpcResps.Count)"
+  Assert-True ($rpcResps[1].result.tools.Count -eq 8) "Expected 8 MCP tools, got $($rpcResps[1].result.tools.Count)"
+  Assert-True (-not $rpcResps[2].result.isError) "collab_remember via MCP failed"
+  Assert-True ([bool]$rpcResps[4].result.isError) "MCP lock conflict should return isError=true without crashing server"
+  Assert-True (-not $rpcResps[5].result.isError) "MCP server should remain alive after lock conflict"
 
   Write-Output "ALL SMOKE TESTS PASSED!"
 } finally {

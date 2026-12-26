@@ -20,6 +20,7 @@
 - **共享任务看板 (`tasks.json`)**：支持 `task-add` / `task-update` / `task-list`，明确负责人、依赖关系与关联文件。
 
 ### 3. 并发安全与零依赖（Windows PowerShell 5.1 原生支持）
+- **MCP 工具直连 (`mcp_config.json`)**：提供 `collab_status`、`collab_register`、`collab_remember`、`collab_decide`、`collab_task`、`collab_lock`、`collab_message`、`collab_maintain` 等结构化 MCP 工具，无需拼长命令行即可可靠协同；
 - 纯 PowerShell 5.1 脚本实现，无需 Python 或 Node.js；
 - 所有共享状态读写均使用 **命名 Mutex + 原子临时文件替换 + UTF-8 无 BOM 编码**，多窗口同时写入也不会损坏 JSON 或出现中文乱码；
 - **按对话独立分片**：在线状态（`sessions/<convId>.json`）和已读游标（`cursors/<convId>.json`）均按对话 ID 隔离存储。
@@ -90,6 +91,7 @@ git clone https://github.com/joseph44-rm/project-collab.git "$env:USERPROFILE\.g
 ```text
 project-collab/
 ├── plugin.json                  # 插件清单与推荐提示词
+├── mcp_config.json              # 原生 MCP stdio 服务配置
 ├── hooks.json                   # SessionStart & PreInvocation 生命周期钩子配置
 ├── README.md                    # 说明文档
 ├── LICENSE                      # MIT License
@@ -102,6 +104,7 @@ project-collab/
 │       └── SKILL.md             # Skill 主说明与多对话协作工作流
 ├── scripts/
 │   ├── collab.ps1               # 协作中心 CLI（记忆/决策/任务/文件锁/消息/peers/spawn）
+│   ├── collab_mcp.ps1           # 原生 MCP stdio 服务（结构化协作工具）
 │   └── hook.ps1                 # Hook 处理器（自动上下文注入与增量消息投递）
 └── tests/
     └── smoke.ps1                # 端到端自动化冒烟测试
