@@ -6,17 +6,17 @@
 
 ## 核心亮点
 
-### 1. 开箱即用：新项目自动接入、同项目自动共享记忆
+### 1. 开箱即用：新项目自动接入、自动画像、同项目自动共享记忆
 只要打开任意项目工作区，**无需手动执行初始化**——首次开启对话时插件会自动在该项目根目录创建独立隔离的 `.agents/collab/`（不同项目完全隔离，互不串库），并内置 `.agents/collab/.gitignore`（默认 `*`）保证不污染原项目的 `git status`：
-- **`MEMORY.md`**：项目概览、架构约定、用户偏好与共享事实；
-- **`DECISIONS.md`**：跨对话关键决策记录（含决策人与理由）；
-- **自动注入 (`SessionStart` Hook)**：每个新开对话都会自动带入当前项目的记忆、其他活跃/历史对话、未完成任务、文件锁与近期消息——无需重复交代背景；
+- **新项目自动画像**：首次 `init` 自动扫描 Git 分支、顶层目录结构及 `README.md` / `package.json` / `pyproject.toml` / `Cargo.toml` / `go.mod` / `plugin.json` 写入 `Project Overview`；
+- **`MEMORY.md` & `DECISIONS.md`**：共享项目记忆与跨对话关键决策记录；
+- **智能注入 (`SessionStart` Hook)**：新开对话自动带入项目概览、各分区**最新记忆条目**（尾部优先保留，防止新记忆被截断）、最近 3 条决策、活跃对话（自动折叠 >24h 历史会话）、进行中任务、文件锁与近期消息；
 - 如需对某个特定文件夹关闭自动互联，放置空文件 `.agents/collab/.disabled` 即可跳过。
 
 ### 2. 跨对话「实时消息总线 & 防冲突文件锁」
 多个对话窗口同时并行工作时：
-- **实时消息同步 (`PreInvocation` Hook)**：仅在每轮用户发言开始（`invocationNum == 0`）按游标增量检查未读消息，收到其他对话发来的 `handoff` / `question` / `alert` 时自动注入当前对话，无新消息时零额外 Token 开销；
-- **文件软锁 (`claim` / `release`)**：修改共享文件前先申请软锁；若另一个活跃对话已占用同一文件，自动返回退出码 `2` 拦截并提示协调，防止并发覆盖；
+- **字节偏移增量同步 (`PreInvocation` Hook)**：仅在每轮用户发言开始（`invocationNum == 0`）按游标 `lastMsgOffset` 增量读取 `messages.jsonl`（无新增字节时直接跳过），收到 `handoff` / `question` / `alert` 时自动注入当前对话；
+- **文件软锁与超时接管 (`claim` / `release`)**：修改共享文件前先申请软锁；若另一个活跃对话仍在 TTL（默认 `120` 分钟，可通过 `config.json` 的 `lockTtlMinutes` 配置）内占用同一文件，返回退出码 `2` 拦截提示协调；若持有会话已 `done` 或超时失联，则自动接管；
 - **共享任务看板 (`tasks.json`)**：支持 `task-add` / `task-update` / `task-list`，明确负责人、依赖关系与关联文件。
 
 ### 3. 并发安全与零依赖（Windows PowerShell 5.1 原生支持）
@@ -59,6 +59,23 @@ git clone https://github.com/joseph44-rm/project-collab.git "$env:USERPROFILE\.g
 
 > **Git 洁净保证**：插件会自动写入 `.agents/collab/.gitignore`（默认忽略整个目录），不会影响目标业务仓库的 `git status`；如果团队希望把 `MEMORY.md` / `DECISIONS.md` 提交进版本库，删改 `.agents/collab/.gitignore` 即可。
 > **按项目停用**：如果某个目录不需要自动协作，在该目录下创建 `.agents/collab/.disabled` 空文件即可。
+
+---
+
+## 原生 MCP 工具一览
+
+安装启用插件后（新增/更新 `mcp_config.json` 后在 **Plugins → Project Collab** 关闭再重新开启即可热加载），Agent 可直接调用以下 8 个结构化 MCP 工具：
+
+| 工具名 | 作用 |
+| :--- | :--- |
+| `collab_status` | 查看当前项目的活跃会话、共享任务、文件软锁、未读数与最近消息 |
+| `collab_register` | 注册或更新当前对话的角色、状态（`active`/`idle`/`blocked`/`done`）与摘要 |
+| `collab_remember` | 向 `.agents/collab/MEMORY.md` 追加共享事实或约定 |
+| `collab_decide` | 向 `.agents/collab/DECISIONS.md` 记录关键决策与理由 |
+| `collab_task` | 在共享看板添加、更新或查询任务（`action: add \| update \| list`） |
+| `collab_lock` | 申请或释放文件软锁（`action: claim \| release`，冲突时返回结构化错误不崩进程） |
+| `collab_message` | 发送跨对话消息或读取收件箱（`action: send \| inbox`） |
+| `collab_maintain` | 执行记忆归档压缩（`compact_memory`）或陈旧锁/会话清理（`prune`） |
 
 ---
 
@@ -109,6 +126,20 @@ project-collab/
 └── tests/
     └── smoke.ps1                # 端到端自动化冒烟测试
 ```
+
+---
+
+## 更新日志
+
+- **v1.1.0**：
+  - 新增原生 stdio **MCP 工具服务**（`mcp_config.json` + `scripts/collab_mcp.ps1`，暴露 8 个结构化协作工具）；
+  - `PreInvocation` 改为基于 `lastMsgOffset` 的**字节偏移增量读取** `messages.jsonl`；
+  - 新项目首次初始化自动扫描 Git 分支、顶层结构与清单文件生成 **Project Overview**；
+  - `SessionStart` 改为按分区**尾部优先保留**最新记忆并展示最近 3 条决策，同时折叠超 24h 历史会话；
+  - `claim` 支持软锁 TTL 超时自动接管，新增 `compact-memory` 记忆归档与 `prune` 清理命令，修复互斥锁脚本块作用域返回值问题；
+  - 端到端冒烟测试扩展至 10 项全覆盖。
+- **v1.0.0**：
+  - 初始发布：单项目 `.agents/collab/` 自动初始化与 `.gitignore` 隔离、`SessionStart`/`PreInvocation` 钩子自动同步、任务看板、文件软锁、消息总线及 `ConversationService` 同项目队友对话拉起。
 
 ---
 
