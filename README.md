@@ -71,11 +71,13 @@ git clone https://github.com/joseph44-rm/project-collab.git "$env:USERPROFILE\.g
 | `register` | 注册/更新当前对话角色与状态 | `collab.ps1 register -Role "frontend" -Summary "开发登录页"` |
 | `status` | 查看在线对话、任务、文件锁与未读数 | `collab.ps1 status` |
 | `remember` | 追加一条项目共享记忆到 `MEMORY.md` | `collab.ps1 remember -Text "接口统一返回 {code,data,msg}"` |
+| `compact-memory` | 将较早记忆归档至 `archive/`，保留最新条目 | `collab.ps1 compact-memory -KeepPerSection 15` |
 | `decide` | 记录关键决策到 `DECISIONS.md` | `collab.ps1 decide -Decision "采用 JWT" -Rationale "无状态易扩展"` |
 | `task-add` | 新增协作任务 (`T-1`, `T-2`...) | `collab.ps1 task-add -Title "联调登录接口" -Assign "frontend"` |
 | `task-update` | 更新任务状态/负责人/备注 | `collab.ps1 task-update -Id "T-1" -Status "done"` |
-| `claim` | 对即将编辑的文件加软锁 | `collab.ps1 claim -Paths "src/api.ts" -Reason "新增鉴权"` |
+| `claim` | 对即将编辑的文件加软锁（支持超时自动接管） | `collab.ps1 claim -Paths "src/api.ts" -Reason "新增鉴权"` |
 | `release` | 释放指定文件或当前对话全部软锁 | `collab.ps1 release -All` |
+| `prune` | 清理过期软锁与超过 7 天未活跃的会话文件 | `collab.ps1 prune` |
 | `send` | 发送消息给 `@all` / 对话 ID / 角色 | `collab.ps1 send -To "all" -Type "handoff" -Body "接口已就绪"` |
 | `inbox` | 拉取未读消息（可选 `-MarkRead`） | `collab.ps1 inbox -MarkRead` |
 | `peers` | 列出同项目所有 Antigravity 对话 *(需沙箱外)* | `collab.ps1 peers` |

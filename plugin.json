@@ -2,7 +2,7 @@
   "name": "project-collab",
   "displayName": "Project Collab",
   "description": "Interconnect conversations in the same project with shared memory, task board, file locks, message inbox, and automatic session sync.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "logo": "assets/logo.svg",
   "author": {
     "name": "joseph44-rm",

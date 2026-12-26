@@ -91,14 +91,19 @@ Before editing shared files while other conversations may be active:
    powershell -NoProfile -ExecutionPolicy Bypass -File $c claim -Paths "src/app.ts,src/api.ts" -Reason "重构认证接口"
    ```
    - If `claim` exits with code `2`, another active conversation currently holds
-     that file. **Do not overwrite their work.** Send them a message (`send`)
-     or ask the user how to coordinate. Only pass `-Force` if the user confirms
-     the lock is stale.
+     that file within the TTL window (default `120` minutes). **Do not
+     overwrite their work.** Send them a message (`send`) or ask the user how to
+     coordinate. Locks held by `done` or stale sessions (> TTL) are reclaimed
+     automatically. Only pass `-Force` if the user confirms an active lock is
+     stale.
 3. When finished editing, release locks and mark the task done:
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File $c release -All
    powershell -NoProfile -ExecutionPolicy Bypass -File $c task-update -Id "T-1" -Status "done" -Notes "已完成接口更新"
    ```
+4. Housekeeping for long-running projects:
+   - Run `compact-memory -KeepPerSection 15` to archive older bullets from `MEMORY.md` into `archive/`.
+   - Run `prune` to clear stale locks and sessions idle > 7 days.
 
 ### 5. Send Messages & Hand Off Work
 

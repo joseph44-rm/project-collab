@@ -248,26 +248,83 @@ $sessObj = [ordered]@{
 }
 Write-Utf8 $selfSessPath (ConvertTo-Json -InputObject $sessObj -Depth 4)
 
-# Read messages and state
+# Load cursor first for incremental offset reading
+$cursorPath = Join-Path $curDir "$convId.json"
+$prevSeq = 0
+$prevRev = 0
+$prevOffset = [long]0
+$hasPrevOffset = $false
+if (Test-Path -LiteralPath $cursorPath) {
+  try {
+    $cur = (Read-Utf8 $cursorPath) | ConvertFrom-Json
+    if ($cur) {
+      $prevSeq = [int]$cur.lastMsgSeq
+      $prevRev = [int]$cur.lastStateRev
+      if ($cur.PSObject.Properties.Name -contains "lastMsgOffset") {
+        $prevOffset = [long]$cur.lastMsgOffset
+        $hasPrevOffset = $true
+      }
+    }
+  } catch {}
+}
+
+# Read messages (incrementally by byte offset on PreInvocation)
 $msgPath = Join-Path $collabDir "messages.jsonl"
 $msgs = @()
+$maxSeq = $prevSeq
+$newOffset = [long]0
 if (Test-Path -LiteralPath $msgPath) {
-  $lines = [System.IO.File]::ReadAllLines($msgPath, [System.Text.Encoding]::UTF8)
-  $idx = 0
-  foreach ($line in $lines) {
-    $idx++
-    if (-not $line -or -not $line.Trim()) { continue }
-    try {
-      $m = $line | ConvertFrom-Json
-      if (-not ($m.PSObject.Properties.Name -contains "seq")) {
-        $m | Add-Member -NotePropertyName "seq" -NotePropertyValue $idx -Force
+  $fs = $null
+  try {
+    $fs = [System.IO.File]::Open($msgPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $fileLen = $fs.Length
+    $newOffset = $fileLen
+    $seekPos = [long]0
+    if ($event -eq "PreInvocation" -and -not $justAutoInited -and $hasPrevOffset) {
+      if ($fileLen -eq $prevOffset) {
+        $seekPos = -1
+      } elseif ($fileLen -gt $prevOffset) {
+        $seekPos = $prevOffset
+      } else {
+        $seekPos = [long]0
+        $prevSeq = 0
+        $maxSeq = 0
       }
-      $msgs += $m
-    } catch {}
+    } else {
+      $maxSeq = 0
+    }
+    if ($seekPos -ge 0 -and $fileLen -gt $seekPos) {
+      $fs.Seek($seekPos, [System.IO.SeekOrigin]::Begin) | Out-Null
+      $byteCount = [int]($fileLen - $seekPos)
+      $buf = New-Object byte[] $byteCount
+      $readTotal = 0
+      while ($readTotal -lt $byteCount) {
+        $n = $fs.Read($buf, $readTotal, $byteCount - $readTotal)
+        if ($n -le 0) { break }
+        $readTotal += $n
+      }
+      if ($readTotal -gt 0) {
+        $chunk = [System.Text.Encoding]::UTF8.GetString($buf, 0, $readTotal)
+        $lines = $chunk -split "\r?\n"
+        $idx = $prevSeq
+        foreach ($line in $lines) {
+          if (-not $line -or -not $line.Trim()) { continue }
+          $idx++
+          try {
+            $m = $line | ConvertFrom-Json
+            if (-not ($m.PSObject.Properties.Name -contains "seq")) {
+              $m | Add-Member -NotePropertyName "seq" -NotePropertyValue $idx -Force
+            }
+            $msgs += $m
+            if ([int]$m.seq -gt $maxSeq) { $maxSeq = [int]$m.seq }
+          } catch {}
+        }
+      }
+    }
+  } finally {
+    if ($fs) { $fs.Dispose() }
   }
 }
-$maxSeq = 0
-foreach ($m in $msgs) { if ([int]$m.seq -gt $maxSeq) { $maxSeq = [int]$m.seq } }
 
 $stateRev = 0
 $lastWriter = ""
@@ -284,23 +341,11 @@ if (Test-Path -LiteralPath $statePath) {
   } catch {}
 }
 
-$cursorPath = Join-Path $curDir "$convId.json"
-$prevSeq = 0
-$prevRev = 0
-if (Test-Path -LiteralPath $cursorPath) {
-  try {
-    $cur = (Read-Utf8 $cursorPath) | ConvertFrom-Json
-    if ($cur) {
-      $prevSeq = [int]$cur.lastMsgSeq
-      $prevRev = [int]$cur.lastStateRev
-    }
-  } catch {}
-}
-
 # Save updated cursor
 $newCur = [ordered]@{
   conversationId = $convId
   lastMsgSeq     = $maxSeq
+  lastMsgOffset  = $newOffset
   lastStateRev   = $stateRev
   updatedAt      = $nowIso
 }

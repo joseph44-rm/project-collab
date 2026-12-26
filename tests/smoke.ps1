@@ -166,6 +166,14 @@ try {
   $msgPruneSess = $resPruneSess.injectSteps[0].systemMessage.systemMessage
   Assert-True ($msgPruneSess -match "已结束或超 24h 未活跃") "SessionStart should collapse 48h-old session into stale count"
 
+  Write-Output "9. Testing incremental byte-offset message cursor..."
+  $curD = Get-Content -Raw -Encoding UTF8 (Join-Path $testProj ".agents\collab\cursors\conv-dddd4444.json") | ConvertFrom-Json
+  Assert-True ($curD.lastMsgOffset -gt 0) "Cursor should record lastMsgOffset > 0"
+  & $collab send -Root $testProj -ConvId "conv-aaaa1111" -To "all" -Type "info" -Body "增量字节读取验证消息" | Out-Null
+  $resInc = Invoke-Hook @{ conversationId = "conv-dddd4444"; workspacePaths = @($testProj); hookEventName = "PreInvocation"; invocationNum = 0 }
+  $msgInc = $resInc.injectSteps[0].systemMessage.systemMessage
+  Assert-True ($msgInc -match "增量字节读取验证消息") "PreInvocation should read newly appended message via byte offset"
+
   Write-Output "ALL SMOKE TESTS PASSED!"
 } finally {
   if (Test-Path -LiteralPath $testProj) {
