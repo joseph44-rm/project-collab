@@ -290,6 +290,10 @@ switch ($Command.ToLowerInvariant()) {
         }
         Write-JsonFile $cfgPath $cfg
       }
+      $giPath = Join-Path $collabDir ".gitignore"
+      if (-not (Test-Path -LiteralPath $giPath)) {
+        Write-Utf8Text $giPath "*`n"
+      }
       $memPath = Join-Path $collabDir "MEMORY.md"
       if (-not (Test-Path -LiteralPath $memPath)) {
         $pName = if ($ProjectName) { $ProjectName } else { Split-Path -Leaf $wsRoot }

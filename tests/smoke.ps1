@@ -54,9 +54,24 @@ try {
     Assert-True (-not $hasBom) "JSON file must not have UTF-8 BOM: $jsonFile"
   }
 
-  Write-Output "2. Testing hook on uninitialized project..."
-  $res0 = Invoke-Hook @{ conversationId = "conv-aaaa1111"; workspacePaths = @($testProj); hookEventName = "SessionStart" }
-  Assert-True ($null -eq $res0.injectSteps) "Should be empty on uninitialized project"
+  Write-Output "2. Testing hook guardrails (empty workspace / .disabled) and auto-init..."
+  $resNoWs = Invoke-Hook @{ conversationId = "conv-no-ws"; workspacePaths = @(); cwd = $testProj; hookEventName = "SessionStart" }
+  Assert-True ($null -eq $resNoWs.injectSteps) "Should not auto-init when workspacePaths is empty"
+
+  $disabledProj = Join-Path $testProj "opted-out"
+  New-Item -ItemType Directory -Force -Path (Join-Path $disabledProj ".agents\collab") | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $disabledProj ".agents\collab\.disabled"), "")
+  $resDisabled = Invoke-Hook @{ conversationId = "conv-optout"; workspacePaths = @($disabledProj); hookEventName = "SessionStart" }
+  Assert-True ($null -eq $resDisabled.injectSteps) "Should skip when .disabled marker exists"
+
+  $autoProj = Join-Path $testProj "auto-git-proj"
+  New-Item -ItemType Directory -Force -Path $autoProj | Out-Null
+  git init $autoProj | Out-Null
+  $resAuto = Invoke-Hook @{ conversationId = "conv-auto1111"; workspacePaths = @($autoProj); hookEventName = "SessionStart" }
+  Assert-True ($null -ne $resAuto.injectSteps) "Auto-init should inject SessionStart briefing on brand new project"
+  Assert-True (Test-Path -LiteralPath (Join-Path $autoProj ".agents\collab\config.json")) "Auto-init must create config.json"
+  $gitDirty = git -C $autoProj status --short
+  Assert-True (-not $gitDirty) "Auto-init .gitignore must keep git status clean (got: $gitDirty)"
 
   Write-Output "3. Testing collab.ps1 init, memory, decisions, tasks, locks, and messages..."
   & $collab init -Root $testProj -ProjectName "DemoProj" -ConvId "conv-aaaa1111" -Role "slides" | Out-Null

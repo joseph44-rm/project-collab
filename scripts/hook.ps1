@@ -30,20 +30,71 @@ function Get-Short([string]$Id) {
   return $Id.Substring(0, 8)
 }
 
-function Find-CollabDir($Payload) {
-  $candidates = @()
-  if ($Payload.workspacePaths) {
-    foreach ($wp in $Payload.workspacePaths) {
-      if ($wp) { $candidates += $wp }
+function Test-AutoInitEligible([string]$DirPath) {
+  if (-not $DirPath -or -not (Test-Path -LiteralPath $DirPath -PathType Container)) { return $false }
+  try {
+    $full = [System.IO.Path]::GetFullPath($DirPath).TrimEnd('\', '/')
+  } catch { return $false }
+  if (-not $full) { return $false }
+  # Never auto-init drive roots (e.g. C:) or system/profile roots
+  $root = ([System.IO.Path]::GetPathRoot($full)).TrimEnd('\', '/')
+  if ($full.Equals($root, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+
+  $blocked = @()
+  if ($env:USERPROFILE) {
+    $up = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/')
+    $blocked += $up
+    $geminiDir = Join-Path $up ".gemini"
+    if ($full.Equals($geminiDir, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $full.StartsWith($geminiDir + "\", [System.StringComparison]::OrdinalIgnoreCase)) {
+      return $false
     }
   }
+  if ($env:SystemRoot) {
+    $sr = [System.IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\', '/')
+    if ($full.Equals($sr, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $full.StartsWith($sr + "\", [System.StringComparison]::OrdinalIgnoreCase)) {
+      return $false
+    }
+  }
+  foreach ($b in $blocked) {
+    if ($b -and $full.Equals($b, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+  }
+  # Respect explicit per-project opt-out marker
+  if (Test-Path -LiteralPath (Join-Path $full ".agents\collab\.disabled")) { return $false }
+  return $true
+}
+
+function Resolve-ProjectRootForInit([string]$StartPath) {
+  $cur = $StartPath
+  while ($cur) {
+    if (Test-Path -LiteralPath (Join-Path $cur ".agents\collab\.disabled")) { return "" }
+    if (Test-Path -LiteralPath (Join-Path $cur ".git")) { return $cur }
+    $parent = Split-Path -Parent $cur
+    if (-not $parent -or $parent -eq $cur) { break }
+    $cur = $parent
+  }
+  return $StartPath
+}
+
+function Find-CollabDir($Payload, [string]$ConvId) {
+  $wsList = @()
+  if ($Payload.workspacePaths) {
+    foreach ($wp in $Payload.workspacePaths) {
+      if ($wp) { $wsList += $wp }
+    }
+  }
+  $candidates = @() + $wsList
   if ($Payload.cwd) { $candidates += $Payload.cwd }
+
   foreach ($start in $candidates) {
     $cur = $start
     while ($cur) {
+      $disabledMarker = Join-Path $cur ".agents\collab\.disabled"
+      if (Test-Path -LiteralPath $disabledMarker) { return @{ dir = ""; autoInited = $false } }
       $cfg = Join-Path $cur ".agents\collab\config.json"
       if (Test-Path -LiteralPath $cfg) {
-        return (Join-Path $cur ".agents\collab")
+        return @{ dir = (Join-Path $cur ".agents\collab"); autoInited = $false }
       }
       if (Test-Path -LiteralPath (Join-Path $cur ".git")) { break }
       $parent = Split-Path -Parent $cur
@@ -51,7 +102,24 @@ function Find-CollabDir($Payload) {
       $cur = $parent
     }
   }
-  return ""
+
+  # Auto-initialize for newly opened project workspaces (only when workspacePaths is present)
+  if ($wsList.Count -gt 0) {
+    $projRoot = Resolve-ProjectRootForInit $wsList[0]
+    if ($projRoot -and (Test-AutoInitEligible $projRoot)) {
+      $collabScript = Join-Path $PSScriptRoot "collab.ps1"
+      if (Test-Path -LiteralPath $collabScript) {
+        try {
+          & $collabScript init -Root $projRoot -ConvId $ConvId -Role "participant" -Summary "自动连接项目协作中心" | Out-Null
+          $cDir = Join-Path $projRoot ".agents\collab"
+          if (Test-Path -LiteralPath (Join-Path $cDir "config.json")) {
+            return @{ dir = $cDir; autoInited = $true }
+          }
+        } catch {}
+      }
+    }
+  }
+  return @{ dir = ""; autoInited = $false }
 }
 
 try {
@@ -68,12 +136,14 @@ if ($event -eq "PreInvocation" -and $payload.invocationNum -ne 0) {
   Emit-EmptyAndExit
 }
 
-$collabDir = Find-CollabDir $payload
+$convId = if ($payload.conversationId) { "$($payload.conversationId)" } else { "unknown-$PID" }
+$found = Find-CollabDir $payload $convId
+$collabDir = $found.dir
+$justAutoInited = [bool]$found.autoInited
 if (-not $collabDir) {
   Emit-EmptyAndExit
 }
 
-$convId = if ($payload.conversationId) { "$($payload.conversationId)" } else { "unknown-$PID" }
 $shortId = Get-Short $convId
 $nowIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 
@@ -162,7 +232,7 @@ Write-Utf8 $cursorPath (ConvertTo-Json -InputObject $newCur -Depth 4)
 
 $sb = New-Object System.Text.StringBuilder
 
-if ($event -eq "SessionStart") {
+if ($event -eq "SessionStart" -or $justAutoInited) {
   $cfg = $null
   try { $cfg = (Read-Utf8 (Join-Path $collabDir "config.json")) | ConvertFrom-Json } catch {}
   $projLabel = if ($cfg -and $cfg.projectName) { $cfg.projectName } else { "Current Project" }

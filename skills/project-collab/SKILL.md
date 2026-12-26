@@ -25,8 +25,10 @@ Every project stores its own isolated collaboration hub at
 - `messages.jsonl` — Inter-conversation message bus (`@all`, `@<convId>`, or `@<role>`)
 - `sessions/<convId>.json` — Per-conversation presence, role, and status
 
-When `.agents/collab/config.json` exists in a project, bundled lifecycle hooks
-(`SessionStart` and `PreInvocation` at `invocationNum == 0`) automatically inject
+When a project workspace is opened, bundled lifecycle hooks (`SessionStart` and
+`PreInvocation` at `invocationNum == 0`) automatically initialize
+`.agents/collab/` for that project (with `.agents/collab/.gitignore` so parent
+Git repos stay clean, unless `.agents/collab/.disabled` exists) and inject
 shared memory, open tasks, locks, and unread messages from sibling conversations.
 
 ## CLI Helper
@@ -135,6 +137,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $c spawn -Title "提词卡�
   not verbose step-by-step logs.
 - Always release claimed locks (`release -All`) and mark your session
   `register -Status done` when wrapping up a conversation's work.
-- Remember that `SessionStart` and `PreInvocation` hooks only activate for
-  projects where `.agents/collab/config.json` exists; other projects remain
-  completely untouched.
+- Remember that each project's `.agents/collab/` is completely isolated per
+  project root; to opt a specific directory out of automatic interconnection,
+  create `.agents/collab/.disabled`.
