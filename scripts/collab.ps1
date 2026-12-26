@@ -29,6 +29,7 @@ param(
   [string]$Artifacts = "",
   [switch]$MarkRead,
   [int]$Limit = 20,
+  [int]$KeepPerSection = 15,
   [switch]$IncludeArchived,
   [string]$Prompt = "",
   [string]$Model = "flash",
@@ -387,6 +388,79 @@ switch ($Command.ToLowerInvariant()) {
       Bump-CollabRev $collabDir $effectiveConvId "memory"
     }
     Write-Output "Saved memory note under '## $Section'."
+  }
+
+  "compact-memory" {
+    Ensure-CollabExists $collabDir
+    $keep = if ($KeepPerSection -gt 0) { $KeepPerSection } else { 15 }
+    $stats = @{ archived = 0 }
+    $archiveFile = ""
+    Invoke-WithCollabLock $collabDir {
+      $memPath = Join-Path $collabDir "MEMORY.md"
+      $content = Read-Utf8Text $memPath
+      if (-not $content.Trim()) { return }
+      $lines = $content -split "\r?\n"
+      $outLines = New-Object System.Collections.ArrayList
+      $archivedSections = New-Object System.Collections.ArrayList
+
+      $curHeader = ""
+      $curSectionLines = New-Object System.Collections.ArrayList
+
+      $flushSection = {
+        param($hdr, $secLines)
+        if (-not $hdr -or $hdr -match '^##\s+(Project Overview|Architecture & Conventions)\s*$') {
+          if ($hdr) { [void]$outLines.Add($hdr) }
+          foreach ($l in $secLines) { [void]$outLines.Add($l) }
+          return
+        }
+        $bullets = @($secLines | Where-Object { $_ -match '^\s*-\s+\[' })
+        $other = @($secLines | Where-Object { $_ -notmatch '^\s*-\s+\[' -and $_.Trim() -ne "" })
+        [void]$outLines.Add($hdr)
+        foreach ($o in $other) { [void]$outLines.Add($o) }
+        if ($bullets.Count -gt $keep) {
+          $dropCount = $bullets.Count - $keep
+          $toArchive = $bullets[0..($dropCount - 1)]
+          $toKeep = $bullets[$dropCount..($bullets.Count - 1)]
+          $stats.archived += $toArchive.Count
+          [void]$archivedSections.Add($hdr)
+          foreach ($a in $toArchive) { [void]$archivedSections.Add($a) }
+          [void]$archivedSections.Add("")
+          foreach ($k in $toKeep) { [void]$outLines.Add($k) }
+        } else {
+          foreach ($b in $bullets) { [void]$outLines.Add($b) }
+        }
+        [void]$outLines.Add("")
+      }
+
+      foreach ($ln in $lines) {
+        if ($ln -match '^##\s+') {
+          & $flushSection $curHeader $curSectionLines
+          $curHeader = $ln
+          $curSectionLines = New-Object System.Collections.ArrayList
+        } else {
+          [void]$curSectionLines.Add($ln)
+        }
+      }
+      & $flushSection $curHeader $curSectionLines
+
+      if ($stats.archived -gt 0) {
+        $archDir = Join-Path $collabDir "archive"
+        if (-not (Test-Path -LiteralPath $archDir)) {
+          New-Item -ItemType Directory -Force -Path $archDir | Out-Null
+        }
+        $archiveFile = Join-Path $archDir ("MEMORY-" + (Get-Date).ToString("yyyyMM") + ".md")
+        $archBody = "`n<!-- Archived at $((Get-Date).ToString('yyyy-MM-dd HH:mm')) -->`n" + ($archivedSections -join "`n")
+        Append-Utf8Line $archiveFile $archBody.TrimEnd()
+        $newMem = (($outLines -join "`n").TrimEnd()) + "`n"
+        Write-Utf8Text $memPath $newMem
+        Bump-CollabRev $collabDir $effectiveConvId "memory"
+      }
+    }
+    if ($stats.archived -gt 0) {
+      Write-Output "Archived $($stats.archived) older memory entries to $archiveFile (kept latest $keep per section)."
+    } else {
+      Write-Output "Nothing to compact (all sections within $keep entries)."
+    }
   }
 
   "decide" {
@@ -786,8 +860,9 @@ Commands:
   init        [-ProjectName <name>] [-Role <role>]
   register    [-Role <role>] [-Status <active|idle|blocked|done>] [-Summary <text>]
   status
-  remember    -Text <text> [-Section <name>]
-  decide      -Decision <text> [-Rationale <text>]
+  remember       -Text <text> [-Section <name>]
+  compact-memory [-KeepPerSection <n>]
+  decide         -Decision <text> [-Rationale <text>]
   task-add    -Title <text> [-Notes <text>] [-Assign <id|role>] [-DependsOn <T-1,T-2>] [-Files <a,b>]
   task-update -Id <T-1> [-Status <todo|in_progress|blocked|done|cancelled>] [-Assign <id|role>] [-Notes <text>]
   task-list   [-Status <status>]

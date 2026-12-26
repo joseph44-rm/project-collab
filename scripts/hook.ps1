@@ -1,4 +1,72 @@
-﻿$ErrorActionPreference = "SilentlyContinue"
+﻿function Format-MemoryExcerpt([string]$MemText, [int]$MaxChars = 2200) {
+  $trimmed = $MemText.Trim()
+  if (-not $trimmed) { return "" }
+  if ($trimmed.Length -le $MaxChars) { return $trimmed }
+
+  $lines = $trimmed -split "\r?\n"
+  $sections = New-Object System.Collections.ArrayList
+  $curTitle = ""
+  $curLines = New-Object System.Collections.ArrayList
+  foreach ($ln in $lines) {
+    if ($ln -match '^##\s+(.+)$') {
+      [void]$sections.Add([pscustomobject]@{ title = $curTitle; lines = @($curLines.ToArray()) })
+      $curTitle = $ln
+      $curLines = New-Object System.Collections.ArrayList
+    } else {
+      [void]$curLines.Add($ln)
+    }
+  }
+  [void]$sections.Add([pscustomobject]@{ title = $curTitle; lines = @($curLines.ToArray()) })
+
+  $headParts = New-Object System.Collections.ArrayList
+  $tailParts = New-Object System.Collections.ArrayList
+  foreach ($sec in $sections) {
+    $secText = if ($sec.title) { ($sec.title + "`n" + ($sec.lines -join "`n")).Trim() } else { ($sec.lines -join "`n").Trim() }
+    if (-not $secText) { continue }
+    if (-not $sec.title -or $sec.title -match 'Project Overview|Architecture & Conventions') {
+      [void]$headParts.Add($secText)
+    } else {
+      [void]$tailParts.Add($sec)
+    }
+  }
+
+  $out = New-Object System.Text.StringBuilder
+  $headJoined = ($headParts -join "`n`n").Trim()
+  if ($headJoined.Length -gt 950) { $headJoined = $headJoined.Substring(0, 950) + "`n..." }
+  if ($headJoined) { [void]$out.AppendLine($headJoined) }
+
+  $remaining = $MaxChars - $out.Length - 80
+  if ($remaining -lt 400) { $remaining = 400 }
+  $perSecBudget = if ($tailParts.Count -gt 0) { [Math]::Max(300, [int]($remaining / $tailParts.Count)) } else { $remaining }
+
+  foreach ($sec in $tailParts) {
+    $nonEmpty = @($sec.lines | Where-Object { $_.Trim() -ne "" })
+    if ($nonEmpty.Count -eq 0) {
+      [void]$out.AppendLine("")
+      [void]$out.AppendLine($sec.title)
+      continue
+    }
+    $kept = New-Object System.Collections.ArrayList
+    $used = $sec.title.Length + 2
+    $truncated = $false
+    for ($i = $nonEmpty.Count - 1; $i -ge 0; $i--) {
+      $l = $nonEmpty[$i]
+      if ($used + $l.Length + 1 -gt $perSecBudget -and $kept.Count -gt 0) {
+        $truncated = $true
+        break
+      }
+      $kept.Insert(0, $l)
+      $used += $l.Length + 1
+    }
+    [void]$out.AppendLine("")
+    [void]$out.AppendLine($sec.title)
+    if ($truncated) { [void]$out.AppendLine("- ...(已折叠较早记录；完整记忆请读 .agents/collab/MEMORY.md)") }
+    foreach ($kl in $kept) { [void]$out.AppendLine($kl) }
+  }
+  return $out.ToString().Trim()
+}
+
+$ErrorActionPreference = "SilentlyContinue"
 $ProgressPreference = "SilentlyContinue"
 try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
 
@@ -292,16 +360,26 @@ if ($event -eq "SessionStart" -or $justAutoInited) {
     } catch {}
   }
 
-  # Shared memory excerpt
-  $memText = (Read-Utf8 (Join-Path $collabDir "MEMORY.md")).Trim()
-  if ($memText) {
+  # Shared memory excerpt (head overview + tail-preserved latest facts)
+  $memExcerpt = Format-MemoryExcerpt (Read-Utf8 (Join-Path $collabDir "MEMORY.md")) 2200
+  if ($memExcerpt) {
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("### 共享项目记忆 (.agents/collab/MEMORY.md)")
-    if ($memText.Length -gt 1800) {
-      [void]$sb.AppendLine($memText.Substring(0, 1800))
-      [void]$sb.AppendLine("...(完整内容请读取 .agents/collab/MEMORY.md)")
-    } else {
-      [void]$sb.AppendLine($memText)
+    [void]$sb.AppendLine($memExcerpt)
+  }
+
+  # Recent key decisions
+  $decText = (Read-Utf8 (Join-Path $collabDir "DECISIONS.md")).Trim()
+  if ($decText) {
+    $decBlocks = @($decText -split "(?m)(?=^## \[)" | Where-Object { $_ -match '^## \[' })
+    if ($decBlocks.Count -gt 0) {
+      $recentDecs = if ($decBlocks.Count -gt 3) { $decBlocks[($decBlocks.Count - 3)..($decBlocks.Count - 1)] } else { $decBlocks }
+      [void]$sb.AppendLine("")
+      [void]$sb.AppendLine("### 近期决策 (.agents/collab/DECISIONS.md)")
+      foreach ($db in $recentDecs) {
+        $firstLine = ($db -split "\r?\n")[0].Trim()
+        [void]$sb.AppendLine("- $firstLine")
+      }
     }
   }
 

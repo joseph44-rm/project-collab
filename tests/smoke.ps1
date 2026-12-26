@@ -125,6 +125,20 @@ try {
   $stJson = & $collab status -Root $testProj -ConvId "conv-bbbb2222" | ConvertFrom-Json
   Assert-True ($stJson.sessions.Count -eq 2) "Should have 2 sessions"
 
+  Write-Output "7. Testing tail-preserving memory excerpt & compact-memory..."
+  for ($i = 1; $i -le 30; $i++) {
+    & $collab remember -Root $testProj -ConvId "conv-aaaa1111" -Text ("Long fact #$i " + ("x" * 70)) | Out-Null
+  }
+  $resTail = Invoke-Hook @{ conversationId = "conv-cccc3333"; workspacePaths = @($testProj); hookEventName = "SessionStart" }
+  $msgTail = $resTail.injectSteps[0].systemMessage.systemMessage
+  Assert-True ($msgTail -match "Long fact #30") "SessionStart must preserve newest memory entries at tail"
+  Assert-True ($msgTail -match "统一使用深色科技风") "SessionStart must surface recent DECISIONS.md entries"
+
+  $compactOut = & $collab compact-memory -Root $testProj -ConvId "conv-aaaa1111" -KeepPerSection 5
+  Assert-True ($compactOut -match "Archived 26") "compact-memory should archive 26 of 31 entries (got: $compactOut)"
+  $memAfter = Get-Content -Raw -Encoding UTF8 (Join-Path $testProj ".agents\collab\MEMORY.md")
+  Assert-True ($memAfter -match "Long fact #30" -and -not ($memAfter -match "Long fact #1 ")) "MEMORY.md should keep newest 5 and archive #1"
+
   Write-Output "ALL SMOKE TESTS PASSED!"
 } finally {
   if (Test-Path -LiteralPath $testProj) {
