@@ -30,6 +30,7 @@ param(
   [switch]$MarkRead,
   [int]$Limit = 20,
   [int]$KeepPerSection = 15,
+  [int]$StaleMinutes = 120,
   [switch]$IncludeArchived,
   [string]$Prompt = "",
   [string]$Model = "flash",
@@ -70,6 +71,26 @@ function Get-ShortId([string]$Id) {
   if (-not $Id) { return "unknown" }
   if ($Id.Length -le 8) { return $Id }
   return $Id.Substring(0, 8)
+}
+
+function Get-LockTtlMinutes([string]$CollabDir, [int]$ExplicitMinutes) {
+  if ($PSBoundParameters.ContainsKey("StaleMinutes") -or $ExplicitMinutes -ne 120) { return $ExplicitMinutes }
+  $cfgPath = Join-Path $CollabDir "config.json"
+  if (Test-Path -LiteralPath $cfgPath) {
+    try {
+      $cfg = Read-JsonFile $cfgPath
+      if ($cfg -and $cfg.lockTtlMinutes) { return [int]$cfg.lockTtlMinutes }
+    } catch {}
+  }
+  return $ExplicitMinutes
+}
+
+function Test-TimestampOlderThan($IsoStr, [int]$Minutes) {
+  if (-not $IsoStr -or $Minutes -le 0) { return $false }
+  try {
+    $dt = [datetime]::Parse("$IsoStr", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+    return (((Get-Date).ToUniversalTime() - $dt.ToUniversalTime()).TotalMinutes -ge $Minutes)
+  } catch { return $false }
 }
 
 function Get-NowIso() {
@@ -350,15 +371,15 @@ switch ($Command.ToLowerInvariant()) {
 
   "register" {
     Ensure-CollabExists $collabDir
-    $sess = $null
+    $ctx = @{ sess = $null }
     Invoke-WithCollabLock $collabDir {
       $updates = @{}
       if ($Role) { $updates["role"] = $Role }
       if ($Status) { $updates["status"] = $Status }
       if ($Summary) { $updates["summary"] = $Summary }
-      $sess = Save-SessionObj $collabDir $effectiveConvId $updates
+      $ctx.sess = Save-SessionObj $collabDir $effectiveConvId $updates
     }
-    Write-Output (ConvertTo-Json -InputObject $sess -Depth 4)
+    Write-Output (ConvertTo-Json -InputObject $ctx.sess -Depth 4)
   }
 
   "remember" {
@@ -485,7 +506,7 @@ switch ($Command.ToLowerInvariant()) {
   "task-add" {
     Ensure-CollabExists $collabDir
     if (-not $Title) { throw "-Title is required for 'task-add'." }
-    $created = $null
+    $ctx = @{ created = $null }
     Invoke-WithCollabLock $collabDir {
       $tasksPath = Join-Path $collabDir "tasks.json"
       $db = Read-JsonFile $tasksPath
@@ -517,15 +538,15 @@ switch ($Command.ToLowerInvariant()) {
       }
       Write-JsonFile $tasksPath $outDb
       Bump-CollabRev $collabDir $effectiveConvId "task"
-      $created = $newTask
+      $ctx.created = $newTask
     }
-    Write-Output (ConvertTo-Json -InputObject $created -Depth 6)
+    Write-Output (ConvertTo-Json -InputObject $ctx.created -Depth 6)
   }
 
   "task-update" {
     Ensure-CollabExists $collabDir
     if (-not $Id) { throw "-Id is required for 'task-update'." }
-    $updated = $null
+    $ctx = @{ updated = $null }
     Invoke-WithCollabLock $collabDir {
       $tasksPath = Join-Path $collabDir "tasks.json"
       $db = Read-JsonFile $tasksPath
@@ -548,7 +569,7 @@ switch ($Command.ToLowerInvariant()) {
             updatedAt = Get-NowIso
           }
           [void]$list.Add($ht)
-          $updated = $ht
+          $ctx.updated = $ht
         } else {
           [void]$list.Add($t)
         }
@@ -562,7 +583,7 @@ switch ($Command.ToLowerInvariant()) {
       Write-JsonFile $tasksPath $outDb
       Bump-CollabRev $collabDir $effectiveConvId "task"
     }
-    Write-Output (ConvertTo-Json -InputObject $updated -Depth 6)
+    Write-Output (ConvertTo-Json -InputObject $ctx.updated -Depth 6)
   }
 
   "task-list" {
@@ -584,7 +605,11 @@ switch ($Command.ToLowerInvariant()) {
       }
     }
     if ($normPaths.Count -eq 0) { throw "No valid paths supplied." }
-    $conflicts = @()
+    $ctx = @{
+      conflicts = (New-Object System.Collections.ArrayList)
+      reclaimed = (New-Object System.Collections.ArrayList)
+    }
+    $ttl = Get-LockTtlMinutes $collabDir $StaleMinutes
     Invoke-WithCollabLock $collabDir {
       $locksPath = Join-Path $collabDir "locks.json"
       $db = Read-JsonFile $locksPath
@@ -600,12 +625,17 @@ switch ($Command.ToLowerInvariant()) {
         if ($map.Contains($np)) {
           $holder = $map[$np]
           if ($holder.convId -ne $effectiveConvId -and -not $Force) {
-            # Check if holder session is marked done
+            # Check if holder session is marked done or exceeds stale TTL
             $hSess = Get-SessionObj $collabDir $holder.convId
             $isDone = ($hSess -and $hSess.status -eq "done")
-            if (-not $isDone) {
-              $conflicts += [ordered]@{ path = $np; heldBy = $holder.convId; role = $holder.role; reason = $holder.reason; claimedAt = $holder.claimedAt }
+            $refTs = if ($hSess -and $hSess.lastSeen) { $hSess.lastSeen } else { $holder.claimedAt }
+            $isStale = Test-TimestampOlderThan $refTs $ttl
+            if (-not $isDone -and -not $isStale) {
+              [void]$ctx.conflicts.Add([ordered]@{ path = $np; heldBy = $holder.convId; role = $holder.role; reason = $holder.reason; claimedAt = $holder.claimedAt })
               continue
+            }
+            if ($isStale -and -not $isDone) {
+              [void]$ctx.reclaimed.Add("$np (from stale $(Get-ShortId $holder.convId))")
             }
           }
         }
@@ -617,20 +647,23 @@ switch ($Command.ToLowerInvariant()) {
           claimedAt = Get-NowIso
         }
       }
-      if ($conflicts.Count -gt 0) {
-        $msg = ConvertTo-Json -InputObject $conflicts -Depth 4
+      if ($ctx.conflicts.Count -gt 0) {
+        $msg = ConvertTo-Json -InputObject @($ctx.conflicts.ToArray()) -Depth 4
         [Console]::Error.WriteLine("Lock conflict detected (coordinate via 'send' or pass -Force if stale):`n$msg")
         exit 2
       }
       Write-JsonFile $locksPath ([ordered]@{ version = 1; locks = $map })
       Bump-CollabRev $collabDir $effectiveConvId "lock"
     }
+    if ($ctx.reclaimed.Count -gt 0) {
+      Write-Output ("Reclaimed stale lock(s): " + ($ctx.reclaimed.ToArray() -join ", "))
+    }
     Write-Output ("Claimed: " + ($normPaths -join ", "))
   }
 
   "release" {
     Ensure-CollabExists $collabDir
-    $released = @()
+    $ctx = @{ released = (New-Object System.Collections.ArrayList) }
     Invoke-WithCollabLock $collabDir {
       $locksPath = Join-Path $collabDir "locks.json"
       $db = Read-JsonFile $locksPath
@@ -652,22 +685,64 @@ switch ($Command.ToLowerInvariant()) {
             $shouldDrop = $true
           }
           if ($shouldDrop) {
-            $released += $prop.Name
+            [void]$ctx.released.Add($prop.Name)
           } else {
             $map[$prop.Name] = $val
           }
         }
       }
       Write-JsonFile $locksPath ([ordered]@{ version = 1; locks = $map })
-      if ($released.Count -gt 0) { Bump-CollabRev $collabDir $effectiveConvId "lock" }
+      if ($ctx.released.Count -gt 0) { Bump-CollabRev $collabDir $effectiveConvId "lock" }
     }
-    Write-Output ("Released: " + $(if ($released.Count -gt 0) { $released -join ", " } else { "(none)" }))
+    Write-Output ("Released: " + $(if ($ctx.released.Count -gt 0) { $ctx.released.ToArray() -join ", " } else { "(none)" }))
+  }
+
+  "prune" {
+    Ensure-CollabExists $collabDir
+    $ttl = Get-LockTtlMinutes $collabDir $StaleMinutes
+    $ctx = @{
+      droppedLocks    = (New-Object System.Collections.ArrayList)
+      droppedSessions = 0
+    }
+    Invoke-WithCollabLock $collabDir {
+      $locksPath = Join-Path $collabDir "locks.json"
+      $db = Read-JsonFile $locksPath
+      $map = [ordered]@{}
+      if ($db -and $db.locks) {
+        foreach ($prop in $db.locks.PSObject.Properties) {
+          $val = $prop.Value
+          $hSess = Get-SessionObj $collabDir $val.convId
+          $isDone = ($hSess -and $hSess.status -eq "done")
+          $refTs = if ($hSess -and $hSess.lastSeen) { $hSess.lastSeen } else { $val.claimedAt }
+          if ($isDone -or (Test-TimestampOlderThan $refTs $ttl)) {
+            [void]$ctx.droppedLocks.Add($prop.Name)
+          } else {
+            $map[$prop.Name] = $val
+          }
+        }
+      }
+      if ($ctx.droppedLocks.Count -gt 0) {
+        Write-JsonFile $locksPath ([ordered]@{ version = 1; locks = $map })
+        Bump-CollabRev $collabDir $effectiveConvId "lock"
+      }
+      $sessDir = Join-Path $collabDir "sessions"
+      foreach ($sf in (Get-ChildItem -LiteralPath $sessDir -Filter "*.json" -ErrorAction SilentlyContinue)) {
+        try {
+          $so = Read-JsonFile $sf.FullName
+          if ($so -and $so.conversationId -ne $effectiveConvId -and (Test-TimestampOlderThan $so.lastSeen 10080)) {
+            Remove-Item -LiteralPath $sf.FullName -Force
+            $ctx.droppedSessions++
+          }
+        } catch {}
+      }
+    }
+    Write-Output "Pruned $($ctx.droppedLocks.Count) stale lock(s) and $($ctx.droppedSessions) expired session(s) (>7d)."
   }
 
   "send" {
     Ensure-CollabExists $collabDir
     if (-not $Body) { throw "-Body is required for 'send'." }
-    $sentObj = $null
+    $ctx = @{ sentObj = $null }
     Invoke-WithCollabLock $collabDir {
       $msgPath = Join-Path $collabDir "messages.jsonl"
       $existingLines = if (Test-Path -LiteralPath $msgPath) {
@@ -693,9 +768,9 @@ switch ($Command.ToLowerInvariant()) {
       $line = ConvertTo-Json -InputObject $msg -Compress -Depth 6
       Append-Utf8Line $msgPath $line
       Bump-CollabRev $collabDir $effectiveConvId "message"
-      $sentObj = $msg
+      $ctx.sentObj = $msg
     }
-    Write-Output (ConvertTo-Json -InputObject $sentObj -Depth 4)
+    Write-Output (ConvertTo-Json -InputObject $ctx.sentObj -Depth 4)
   }
 
   "inbox" {
@@ -866,8 +941,9 @@ Commands:
   task-add    -Title <text> [-Notes <text>] [-Assign <id|role>] [-DependsOn <T-1,T-2>] [-Files <a,b>]
   task-update -Id <T-1> [-Status <todo|in_progress|blocked|done|cancelled>] [-Assign <id|role>] [-Notes <text>]
   task-list   [-Status <status>]
-  claim       -Paths <a,b> [-Reason <text>] [-Force]
-  release     [-Paths <a,b> | -All]
+  claim          -Paths <a,b> [-Reason <text>] [-StaleMinutes <n>] [-Force]
+  release        [-Paths <a,b> | -All]
+  prune          [-StaleMinutes <n>]
   send        -Body <text> [-To <all|convId|role>] [-Type <info|handoff|question|reply|alert>] [-Artifacts <a,b>]
   inbox       [-MarkRead] [-All] [-Limit <n>]
   peers       [-IncludeArchived]            (requires BypassSandbox: true)

@@ -98,6 +98,14 @@ function Get-Short([string]$Id) {
   return $Id.Substring(0, 8)
 }
 
+function Test-OlderThanMinutes($IsoStr, [int]$Minutes) {
+  if (-not $IsoStr -or $Minutes -le 0) { return $false }
+  try {
+    $dt = [datetime]::Parse("$IsoStr", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+    return (((Get-Date).ToUniversalTime() - $dt.ToUniversalTime()).TotalMinutes -ge $Minutes)
+  } catch { return $false }
+}
+
 function Test-AutoInitEligible([string]$DirPath) {
   if (-not $DirPath -or -not (Test-Path -LiteralPath $DirPath -PathType Container)) { return $false }
   try {
@@ -306,21 +314,36 @@ if ($event -eq "SessionStart" -or $justAutoInited) {
   $projLabel = if ($cfg -and $cfg.projectName) { $cfg.projectName } else { "Current Project" }
   [void]$sb.AppendLine("[Project Collab] 已自动连接项目共享记忆与协作中心 (.agents/collab/) — 项目: $projLabel | 当前对话: $shortId")
 
-  # Active sibling sessions
-  $siblings = @()
+  # Active sibling sessions (filter out stale >24h or done into compact summary)
+  $activeSiblings = @()
+  $staleCount = 0
+  $sessById = @{}
   foreach ($sf in (Get-ChildItem -LiteralPath $sessDir -Filter "*.json" -ErrorAction SilentlyContinue)) {
     try {
       $s = (Read-Utf8 $sf.FullName) | ConvertFrom-Json
-      if ($s -and $s.conversationId -ne $convId) { $siblings += $s }
+      if ($s -and $s.conversationId) {
+        $sessById[$s.conversationId] = $s
+        if ($s.conversationId -ne $convId) {
+          if ($s.status -eq "done" -or (Test-OlderThanMinutes $s.lastSeen 1440)) {
+            $staleCount++
+          } else {
+            $activeSiblings += $s
+          }
+        }
+      }
     } catch {}
   }
-  if ($siblings.Count -gt 0) {
+  $activeSiblings = @($activeSiblings | Sort-Object -Property lastSeen -Descending)
+  if ($activeSiblings.Count -gt 0 -or $staleCount -gt 0) {
     [void]$sb.AppendLine("")
-    [void]$sb.AppendLine("### 同项目活跃/历史对话")
-    foreach ($s in ($siblings | Select-Object -First 8)) {
+    [void]$sb.AppendLine("### 同项目活跃对话")
+    foreach ($s in ($activeSiblings | Select-Object -First 8)) {
       $rText = if ($s.role) { $s.role } else { "未命名角色" }
       $sumText = if ($s.summary) { " — $($s.summary)" } else { "" }
       [void]$sb.AppendLine("- $($s.shortId) [$rText] ($($s.status))$sumText")
+    }
+    if ($staleCount -gt 0) {
+      [void]$sb.AppendLine("- *(另有 $staleCount 个已结束或超 24h 未活跃的历史对话)*")
     }
   }
 
@@ -341,8 +364,9 @@ if ($event -eq "SessionStart" -or $justAutoInited) {
     } catch {}
   }
 
-  # Active file locks
+  # Active file locks (annotate stale locks past TTL)
   $locksPath = Join-Path $collabDir "locks.json"
+  $lockTtl = if ($cfg -and $cfg.lockTtlMinutes) { [int]$cfg.lockTtlMinutes } else { 120 }
   if (Test-Path -LiteralPath $locksPath) {
     try {
       $ldb = (Read-Utf8 $locksPath) | ConvertFrom-Json
@@ -353,7 +377,10 @@ if ($event -eq "SessionStart" -or $justAutoInited) {
           [void]$sb.AppendLine("### 当前文件占用 (软锁)")
           foreach ($p in ($props | Select-Object -First 12)) {
             $v = $p.Value
-            [void]$sb.AppendLine("- ``$($p.Name)`` -> $($v.role) ($($v.shortId)) $(if($v.reason){"[$($v.reason)]"})")
+            $hSess = if ($sessById.ContainsKey($v.convId)) { $sessById[$v.convId] } else { $null }
+            $refTs = if ($hSess -and $hSess.lastSeen) { $hSess.lastSeen } else { $v.claimedAt }
+            $staleTag = if (($hSess -and $hSess.status -eq "done") -or (Test-OlderThanMinutes $refTs $lockTtl)) { " [已过期可接管]" } else { "" }
+            [void]$sb.AppendLine("- ``$($p.Name)`` -> $($v.role) ($($v.shortId)) $(if($v.reason){"[$($v.reason)]"})$staleTag")
           }
         }
       }

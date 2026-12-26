@@ -78,11 +78,13 @@ try {
   $memInitText = Get-Content -Raw -Encoding UTF8 (Join-Path $testProj ".agents\collab\MEMORY.md")
   Assert-True (-not ($memInitText -match '\$wsRoot')) "MEMORY.md should expand workspace path"
 
-  & $collab register -Root $testProj -ConvId "conv-aaaa1111" -Role "slides" -Summary "重构PPT" | Out-Null
+  $regObj = (& $collab register -Root $testProj -ConvId "conv-aaaa1111" -Role "slides" -Summary "重构PPT") | ConvertFrom-Json
+  Assert-True ($regObj.role -eq "slides") "register should return JSON with role"
   & $collab remember -Root $testProj -ConvId "conv-aaaa1111" -Text "PPT共有12页，第3页讲原理" | Out-Null
   & $collab decide -Root $testProj -ConvId "conv-aaaa1111" -Decision "统一使用深色科技风" -Rationale "现场投影更清晰" | Out-Null
 
-  & $collab task-add -Root $testProj -ConvId "conv-aaaa1111" -Title "更新第3页图示" -Assign "slides" -Files "deck.pptx" | Out-Null
+  $t1Obj = (& $collab task-add -Root $testProj -ConvId "conv-aaaa1111" -Title "更新第3页图示" -Assign "slides" -Files "deck.pptx") | ConvertFrom-Json
+  Assert-True ($t1Obj.id -eq "T-1") "task-add should return T-1 JSON"
   $tRaw1 = Get-Content -Raw -Encoding UTF8 (Join-Path $testProj ".agents\collab\tasks.json")
   Assert-True ($tRaw1 -match '"tasks"\s*:\s*\[') "tasks.json with 1 item must remain JSON array"
 
@@ -121,7 +123,8 @@ try {
   Assert-True ($null -eq $resPreDup.injectSteps) "PreInvocation must not re-deliver read message"
 
   Write-Output "6. Testing release & status..."
-  & $collab release -Root $testProj -ConvId "conv-aaaa1111" -All | Out-Null
+  $relOut = & $collab release -Root $testProj -ConvId "conv-aaaa1111" -All
+  Assert-True ($relOut -match "deck\.pptx") "release -All should list released file (got: $relOut)"
   $stJson = & $collab status -Root $testProj -ConvId "conv-bbbb2222" | ConvertFrom-Json
   Assert-True ($stJson.sessions.Count -eq 2) "Should have 2 sessions"
 
@@ -138,6 +141,26 @@ try {
   Assert-True ($compactOut -match "Archived 26") "compact-memory should archive 26 of 31 entries (got: $compactOut)"
   $memAfter = Get-Content -Raw -Encoding UTF8 (Join-Path $testProj ".agents\collab\MEMORY.md")
   Assert-True ($memAfter -match "Long fact #30" -and -not ($memAfter -match "Long fact #1 ")) "MEMORY.md should keep newest 5 and archive #1"
+
+  Write-Output "8. Testing stale-lock TTL reclamation & stale session pruning..."
+  & $collab claim -Root $testProj -ConvId "conv-stale999" -Paths "stale.ts" -Reason "abandoned work" | Out-Null
+  $staleSessPath = Join-Path $testProj ".agents\collab\sessions\conv-stale999.json"
+  $staleSessObj = [ordered]@{
+    conversationId = "conv-stale999"
+    shortId        = "conv-sta"
+    role           = "ghost"
+    status         = "active"
+    summary        = "closed tab"
+    startedAt      = (Get-Date).ToUniversalTime().AddHours(-48).ToString("yyyy-MM-ddTHH:mm:ssZ")
+    lastSeen       = (Get-Date).ToUniversalTime().AddHours(-48).ToString("yyyy-MM-ddTHH:mm:ssZ")
+  }
+  [System.IO.File]::WriteAllText($staleSessPath, ($staleSessObj | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
+  $reclaimOut = (& $collab claim -Root $testProj -ConvId "conv-bbbb2222" -Paths "stale.ts" -Reason "takeover") -join "`n"
+  Assert-True ($reclaimOut -match "Reclaimed stale lock") "Should auto-reclaim lock from >120m stale session (got: $reclaimOut)"
+
+  $resPruneSess = Invoke-Hook @{ conversationId = "conv-dddd4444"; workspacePaths = @($testProj); hookEventName = "SessionStart" }
+  $msgPruneSess = $resPruneSess.injectSteps[0].systemMessage.systemMessage
+  Assert-True ($msgPruneSess -match "已结束或超 24h 未活跃") "SessionStart should collapse 48h-old session into stale count"
 
   Write-Output "ALL SMOKE TESTS PASSED!"
 } finally {
