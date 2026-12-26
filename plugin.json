@@ -1,0 +1,21 @@
+{
+  "name": "project-collab",
+  "displayName": "Project Collab",
+  "description": "Interconnect conversations in the same project with shared memory, task board, file locks, message inbox, and automatic session sync.",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "joseph44-rm",
+    "url": "https://github.com/joseph44-rm"
+  },
+  "homepage": "https://github.com/joseph44-rm/project-collab",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/joseph44-rm/project-collab.git"
+  },
+  "suggestedPrompts": [
+    "为当前项目开启多对话互联与共享记忆",
+    "查看同项目其他对话的状态、任务与未读消息",
+    "在当前项目新建一个协作队友对话并分配任务"
+  ]
+}

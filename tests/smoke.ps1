@@ -1,0 +1,118 @@
+﻿$ErrorActionPreference = "Stop"
+$pluginDir = Split-Path -Parent $PSScriptRoot
+$collab = Join-Path $pluginDir "scripts\collab.ps1"
+$hook = Join-Path $pluginDir "scripts\hook.ps1"
+$testProj = Join-Path ([System.IO.Path]::GetTempPath()) ("project-collab-smoke-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+
+function Assert-True($cond, $msg) {
+  if (-not $cond) { throw "ASSERTION FAILED: $msg" }
+}
+
+function Invoke-Hook($jsonObj) {
+  $jsonStr = ConvertTo-Json -InputObject $jsonObj -Depth 6 -Compress
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = "powershell.exe"
+  $psi.Arguments = "-NoProfile -NonInteractive -InputFormat Text -ExecutionPolicy Bypass -File `"$hook`""
+  $psi.WorkingDirectory = $pluginDir
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.UseShellExecute = $false
+  $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $bytes = ([System.Text.UTF8Encoding]::new($false)).GetBytes($jsonStr)
+  $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+  $p.StandardInput.BaseStream.Flush()
+  $p.StandardInput.Close()
+  $out = $p.StandardOutput.ReadToEnd()
+  $err = $p.StandardError.ReadToEnd()
+  $p.WaitForExit()
+  if ($p.ExitCode -ne 0) { throw "Hook exited $($p.ExitCode): $err" }
+  return ($out | ConvertFrom-Json)
+}
+
+try {
+  New-Item -ItemType Directory -Force -Path $testProj | Out-Null
+
+  Write-Output "1. Validating manifests, PowerShell syntax, and UTF-8 encoding..."
+  $pj = Get-Content -Raw -Encoding UTF8 (Join-Path $pluginDir "plugin.json") | ConvertFrom-Json
+  Assert-True ($pj.name -eq "project-collab") "plugin.json name"
+  $hj = Get-Content -Raw -Encoding UTF8 (Join-Path $pluginDir "hooks.json") | ConvertFrom-Json
+  Assert-True ($null -ne $hj."project-collab-sync".SessionStart) "hooks.json SessionStart"
+  Assert-True ($null -ne $hj."project-collab-sync".PreInvocation) "hooks.json PreInvocation"
+
+  foreach ($psFile in @($collab, $hook, $PSCommandPath)) {
+    $tokens = $null
+    $parseErrors = $null
+    [System.Management.Automation.Language.Parser]::ParseFile($psFile, [ref]$tokens, [ref]$parseErrors) | Out-Null
+    Assert-True ($parseErrors.Count -eq 0) "Syntax error in ${psFile}: $($parseErrors -join '; ')"
+  }
+
+  foreach ($jsonFile in @((Join-Path $pluginDir "plugin.json"), (Join-Path $pluginDir "hooks.json"))) {
+    $rawBytes = [System.IO.File]::ReadAllBytes($jsonFile)
+    $hasBom = ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF)
+    Assert-True (-not $hasBom) "JSON file must not have UTF-8 BOM: $jsonFile"
+  }
+
+  Write-Output "2. Testing hook on uninitialized project..."
+  $res0 = Invoke-Hook @{ conversationId = "conv-aaaa1111"; workspacePaths = @($testProj); hookEventName = "SessionStart" }
+  Assert-True ($null -eq $res0.injectSteps) "Should be empty on uninitialized project"
+
+  Write-Output "3. Testing collab.ps1 init, memory, decisions, tasks, locks, and messages..."
+  & $collab init -Root $testProj -ProjectName "DemoProj" -ConvId "conv-aaaa1111" -Role "slides" | Out-Null
+  $memInitText = Get-Content -Raw -Encoding UTF8 (Join-Path $testProj ".agents\collab\MEMORY.md")
+  Assert-True (-not ($memInitText -match '\$wsRoot')) "MEMORY.md should expand workspace path"
+
+  & $collab register -Root $testProj -ConvId "conv-aaaa1111" -Role "slides" -Summary "重构PPT" | Out-Null
+  & $collab remember -Root $testProj -ConvId "conv-aaaa1111" -Text "PPT共有12页，第3页讲原理" | Out-Null
+  & $collab decide -Root $testProj -ConvId "conv-aaaa1111" -Decision "统一使用深色科技风" -Rationale "现场投影更清晰" | Out-Null
+
+  & $collab task-add -Root $testProj -ConvId "conv-aaaa1111" -Title "更新第3页图示" -Assign "slides" -Files "deck.pptx" | Out-Null
+  $tRaw1 = Get-Content -Raw -Encoding UTF8 (Join-Path $testProj ".agents\collab\tasks.json")
+  Assert-True ($tRaw1 -match '"tasks"\s*:\s*\[') "tasks.json with 1 item must remain JSON array"
+
+  & $collab task-add -Root $testProj -ConvId "conv-aaaa1111" -Title "同步提词卡" -Assign "script" -DependsOn "T-1" | Out-Null
+  & $collab task-update -Root $testProj -ConvId "conv-aaaa1111" -Id "T-1" -Status "in_progress" | Out-Null
+
+  & $collab claim -Root $testProj -ConvId "conv-aaaa1111" -Paths "deck.pptx" -Reason "编辑第3页" | Out-Null
+  $null = cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File `"$collab`" claim -Root `"$testProj`" -ConvId `"conv-bbbb2222`" -Paths `"deck.pptx`" 2>&1"
+  Assert-True ($LASTEXITCODE -eq 2) "Conflict should exit with code 2 (got $LASTEXITCODE)"
+
+  & $collab send -Root $testProj -ConvId "conv-aaaa1111" -To "all" -Type "handoff" -Body "第3页结构已定，请同步提词卡" -Artifacts "deck.pptx" | Out-Null
+
+  Write-Output "4. Testing SessionStart hook for sibling conversation..."
+  $resStart = Invoke-Hook @{ conversationId = "conv-bbbb2222"; workspacePaths = @($testProj); hookEventName = "SessionStart" }
+  $msgStart = $resStart.injectSteps[0].systemMessage.systemMessage
+  Assert-True ($msgStart -match "DemoProj") "SessionStart missing projectName"
+  Assert-True ($msgStart -match "PPT共有12页") "SessionStart missing MEMORY.md"
+  Assert-True ($msgStart -match "T-1") "SessionStart missing task T-1"
+  Assert-True ($msgStart -match "deck\.pptx") "SessionStart missing lock"
+  Assert-True ($msgStart -match "第3页结构已定") "SessionStart missing recent message"
+
+  Write-Output "5. Testing PreInvocation deduplication & mid-turn gating..."
+  $resPre0 = Invoke-Hook @{ conversationId = "conv-bbbb2222"; workspacePaths = @($testProj); hookEventName = "PreInvocation"; invocationNum = 0 }
+  Assert-True ($null -eq $resPre0.injectSteps) "PreInvocation right after SessionStart should be empty"
+
+  & $collab send -Root $testProj -ConvId "conv-aaaa1111" -To "conv-bbbb2222" -Type "question" -Body "提词卡改好了吗？" | Out-Null
+
+  $resPreMid = Invoke-Hook @{ conversationId = "conv-bbbb2222"; workspacePaths = @($testProj); hookEventName = "PreInvocation"; invocationNum = 1 }
+  Assert-True ($null -eq $resPreMid.injectSteps) "PreInvocation invocationNum=1 must not inject"
+
+  $resPreNew = Invoke-Hook @{ conversationId = "conv-bbbb2222"; workspacePaths = @($testProj); hookEventName = "PreInvocation"; invocationNum = 0 }
+  $msgNew = $resPreNew.injectSteps[0].systemMessage.systemMessage
+  Assert-True ($msgNew -match "提词卡改好了吗") "PreInvocation should deliver unread message"
+
+  $resPreDup = Invoke-Hook @{ conversationId = "conv-bbbb2222"; workspacePaths = @($testProj); hookEventName = "PreInvocation"; invocationNum = 0 }
+  Assert-True ($null -eq $resPreDup.injectSteps) "PreInvocation must not re-deliver read message"
+
+  Write-Output "6. Testing release & status..."
+  & $collab release -Root $testProj -ConvId "conv-aaaa1111" -All | Out-Null
+  $stJson = & $collab status -Root $testProj -ConvId "conv-bbbb2222" | ConvertFrom-Json
+  Assert-True ($stJson.sessions.Count -eq 2) "Should have 2 sessions"
+
+  Write-Output "ALL SMOKE TESTS PASSED!"
+} finally {
+  if (Test-Path -LiteralPath $testProj) {
+    Remove-Item -Recurse -Force -LiteralPath $testProj -ErrorAction SilentlyContinue
+  }
+}

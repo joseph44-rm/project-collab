@@ -1,0 +1,292 @@
+﻿$ErrorActionPreference = "SilentlyContinue"
+$ProgressPreference = "SilentlyContinue"
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
+
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+function Emit-EmptyAndExit {
+  Write-Output "{}"
+  exit 0
+}
+
+function Read-Utf8([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path)) { return "" }
+  return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+}
+
+function Write-Utf8([string]$Path, [string]$Text) {
+  $dir = Split-Path -Parent $Path
+  if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  }
+  $tmp = "$Path.tmp.$PID.$([guid]::NewGuid().ToString('N').Substring(0,8))"
+  [System.IO.File]::WriteAllText($tmp, $Text, $Utf8NoBom)
+  Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Get-Short([string]$Id) {
+  if (-not $Id) { return "unknown" }
+  if ($Id.Length -le 8) { return $Id }
+  return $Id.Substring(0, 8)
+}
+
+function Find-CollabDir($Payload) {
+  $candidates = @()
+  if ($Payload.workspacePaths) {
+    foreach ($wp in $Payload.workspacePaths) {
+      if ($wp) { $candidates += $wp }
+    }
+  }
+  if ($Payload.cwd) { $candidates += $Payload.cwd }
+  foreach ($start in $candidates) {
+    $cur = $start
+    while ($cur) {
+      $cfg = Join-Path $cur ".agents\collab\config.json"
+      if (Test-Path -LiteralPath $cfg) {
+        return (Join-Path $cur ".agents\collab")
+      }
+      if (Test-Path -LiteralPath (Join-Path $cur ".git")) { break }
+      $parent = Split-Path -Parent $cur
+      if (-not $parent -or $parent -eq $cur) { break }
+      $cur = $parent
+    }
+  }
+  return ""
+}
+
+try {
+  $sr = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+  $rawInput = $sr.ReadToEnd()
+  if (-not $rawInput -or -not $rawInput.Trim()) { Emit-EmptyAndExit }
+  $payload = $rawInput | ConvertFrom-Json
+} catch {
+  Emit-EmptyAndExit
+}
+
+$event = "$($payload.hookEventName)"
+if ($event -eq "PreInvocation" -and $payload.invocationNum -ne 0) {
+  Emit-EmptyAndExit
+}
+
+$collabDir = Find-CollabDir $payload
+if (-not $collabDir) {
+  Emit-EmptyAndExit
+}
+
+$convId = if ($payload.conversationId) { "$($payload.conversationId)" } else { "unknown-$PID" }
+$shortId = Get-Short $convId
+$nowIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+# Ensure session & cursor directories
+$sessDir = Join-Path $collabDir "sessions"
+$curDir = Join-Path $collabDir "cursors"
+if (-not (Test-Path -LiteralPath $sessDir)) { New-Item -ItemType Directory -Force -Path $sessDir | Out-Null }
+if (-not (Test-Path -LiteralPath $curDir)) { New-Item -ItemType Directory -Force -Path $curDir | Out-Null }
+
+$selfSessPath = Join-Path $sessDir "$convId.json"
+$selfSess = $null
+if (Test-Path -LiteralPath $selfSessPath) {
+  try { $selfSess = (Read-Utf8 $selfSessPath) | ConvertFrom-Json } catch {}
+}
+$myRole = if ($selfSess -and $selfSess.role) { "$($selfSess.role)" } else { "" }
+
+# Touch own session file (no contention with other conversations)
+$sessObj = [ordered]@{
+  conversationId = $convId
+  shortId        = $shortId
+  role           = $myRole
+  status         = if ($selfSess -and $selfSess.status) { "$($selfSess.status)" } else { "active" }
+  summary        = if ($selfSess -and $selfSess.summary) { "$($selfSess.summary)" } else { "" }
+  startedAt      = if ($selfSess -and $selfSess.startedAt) { "$($selfSess.startedAt)" } else { $nowIso }
+  lastSeen       = $nowIso
+}
+Write-Utf8 $selfSessPath (ConvertTo-Json -InputObject $sessObj -Depth 4)
+
+# Read messages and state
+$msgPath = Join-Path $collabDir "messages.jsonl"
+$msgs = @()
+if (Test-Path -LiteralPath $msgPath) {
+  $lines = [System.IO.File]::ReadAllLines($msgPath, [System.Text.Encoding]::UTF8)
+  $idx = 0
+  foreach ($line in $lines) {
+    $idx++
+    if (-not $line -or -not $line.Trim()) { continue }
+    try {
+      $m = $line | ConvertFrom-Json
+      if (-not ($m.PSObject.Properties.Name -contains "seq")) {
+        $m | Add-Member -NotePropertyName "seq" -NotePropertyValue $idx -Force
+      }
+      $msgs += $m
+    } catch {}
+  }
+}
+$maxSeq = 0
+foreach ($m in $msgs) { if ([int]$m.seq -gt $maxSeq) { $maxSeq = [int]$m.seq } }
+
+$stateRev = 0
+$lastWriter = ""
+$lastKind = ""
+$statePath = Join-Path $collabDir "state.json"
+if (Test-Path -LiteralPath $statePath) {
+  try {
+    $st = (Read-Utf8 $statePath) | ConvertFrom-Json
+    if ($st) {
+      $stateRev = [int]$st.rev
+      $lastWriter = "$($st.lastWriter)"
+      $lastKind = "$($st.lastKind)"
+    }
+  } catch {}
+}
+
+$cursorPath = Join-Path $curDir "$convId.json"
+$prevSeq = 0
+$prevRev = 0
+if (Test-Path -LiteralPath $cursorPath) {
+  try {
+    $cur = (Read-Utf8 $cursorPath) | ConvertFrom-Json
+    if ($cur) {
+      $prevSeq = [int]$cur.lastMsgSeq
+      $prevRev = [int]$cur.lastStateRev
+    }
+  } catch {}
+}
+
+# Save updated cursor
+$newCur = [ordered]@{
+  conversationId = $convId
+  lastMsgSeq     = $maxSeq
+  lastStateRev   = $stateRev
+  updatedAt      = $nowIso
+}
+Write-Utf8 $cursorPath (ConvertTo-Json -InputObject $newCur -Depth 4)
+
+$sb = New-Object System.Text.StringBuilder
+
+if ($event -eq "SessionStart") {
+  $cfg = $null
+  try { $cfg = (Read-Utf8 (Join-Path $collabDir "config.json")) | ConvertFrom-Json } catch {}
+  $projLabel = if ($cfg -and $cfg.projectName) { $cfg.projectName } else { "Current Project" }
+  [void]$sb.AppendLine("[Project Collab] 已自动连接项目共享记忆与协作中心 (.agents/collab/) — 项目: $projLabel | 当前对话: $shortId")
+
+  # Active sibling sessions
+  $siblings = @()
+  foreach ($sf in (Get-ChildItem -LiteralPath $sessDir -Filter "*.json" -ErrorAction SilentlyContinue)) {
+    try {
+      $s = (Read-Utf8 $sf.FullName) | ConvertFrom-Json
+      if ($s -and $s.conversationId -ne $convId) { $siblings += $s }
+    } catch {}
+  }
+  if ($siblings.Count -gt 0) {
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("### 同项目活跃/历史对话")
+    foreach ($s in ($siblings | Select-Object -First 8)) {
+      $rText = if ($s.role) { $s.role } else { "未命名角色" }
+      $sumText = if ($s.summary) { " — $($s.summary)" } else { "" }
+      [void]$sb.AppendLine("- $($s.shortId) [$rText] ($($s.status))$sumText")
+    }
+  }
+
+  # Open tasks
+  $tasksPath = Join-Path $collabDir "tasks.json"
+  if (Test-Path -LiteralPath $tasksPath) {
+    try {
+      $tdb = (Read-Utf8 $tasksPath) | ConvertFrom-Json
+      $openTasks = @($tdb.tasks | Where-Object { $_ -and $_.status -ne "done" -and $_.status -ne "cancelled" })
+      if ($openTasks.Count -gt 0) {
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("### 进行中/待办任务")
+        foreach ($t in ($openTasks | Select-Object -First 10)) {
+          $own = if ($t.owner) { " (owner: $($t.owner))" } else { "" }
+          [void]$sb.AppendLine("- [$($t.id)] [$($t.status)] $($t.title)$own")
+        }
+      }
+    } catch {}
+  }
+
+  # Active file locks
+  $locksPath = Join-Path $collabDir "locks.json"
+  if (Test-Path -LiteralPath $locksPath) {
+    try {
+      $ldb = (Read-Utf8 $locksPath) | ConvertFrom-Json
+      if ($ldb -and $ldb.locks) {
+        $props = @($ldb.locks.PSObject.Properties)
+        if ($props.Count -gt 0) {
+          [void]$sb.AppendLine("")
+          [void]$sb.AppendLine("### 当前文件占用 (软锁)")
+          foreach ($p in ($props | Select-Object -First 12)) {
+            $v = $p.Value
+            [void]$sb.AppendLine("- ``$($p.Name)`` -> $($v.role) ($($v.shortId)) $(if($v.reason){"[$($v.reason)]"})")
+          }
+        }
+      }
+    } catch {}
+  }
+
+  # Shared memory excerpt
+  $memText = (Read-Utf8 (Join-Path $collabDir "MEMORY.md")).Trim()
+  if ($memText) {
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("### 共享项目记忆 (.agents/collab/MEMORY.md)")
+    if ($memText.Length -gt 1800) {
+      [void]$sb.AppendLine($memText.Substring(0, 1800))
+      [void]$sb.AppendLine("...(完整内容请读取 .agents/collab/MEMORY.md)")
+    } else {
+      [void]$sb.AppendLine($memText)
+    }
+  }
+
+  # Recent messages
+  $recentMsgs = @($msgs | Where-Object { $_.fromConvId -ne $convId })
+  if ($recentMsgs.Count -gt 5) { $recentMsgs = $recentMsgs[($recentMsgs.Count - 5)..($recentMsgs.Count - 1)] }
+  if ($recentMsgs.Count -gt 0) {
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("### 最近跨对话消息")
+    foreach ($m in $recentMsgs) {
+      [void]$sb.AppendLine("- [$($m.id) | $($m.type)] $($m.fromRole)($($m.fromShort)) -> $($m.to): $($m.body)")
+    }
+  }
+}
+elseif ($event -eq "PreInvocation") {
+  $newMsgs = @($msgs | Where-Object {
+    [int]$_.seq -gt $prevSeq -and
+    $_.fromConvId -ne $convId -and
+    ($_.to -eq "all" -or $_.to -eq $convId -or $_.to -eq $shortId -or ($myRole -and $_.to -eq $myRole))
+  })
+  $otherStateChanged = ($stateRev -gt $prevRev -and $lastWriter -ne $convId)
+
+  if ($newMsgs.Count -eq 0 -and -not $otherStateChanged) {
+    Emit-EmptyAndExit
+  }
+
+  [void]$sb.AppendLine("[Project Collab 实时同步]")
+  if ($newMsgs.Count -gt 0) {
+    [void]$sb.AppendLine("收到 $($newMsgs.Count) 条来自同项目其他对话的新消息：")
+    foreach ($m in $newMsgs) {
+      $artText = if ($m.artifacts -and $m.artifacts.Count -gt 0) { " [相关文件: $($m.artifacts -join ', ')]" } else { "" }
+      [void]$sb.AppendLine("- [$($m.id) | $($m.type)] $($m.fromRole)($($m.fromShort)) -> $($m.to): $($m.body)$artText")
+    }
+  }
+  if ($otherStateChanged -and $lastKind -ne "message") {
+    [void]$sb.AppendLine("提示：同项目对话 $(Get-Short $lastWriter) 更新了共享状态 ($lastKind)，如需查看最新任务/文件锁/记忆请读取 .agents/collab/ 或运行 collab.ps1 status。")
+  }
+}
+else {
+  Emit-EmptyAndExit
+}
+
+$msgOut = $sb.ToString().Trim()
+if (-not $msgOut) {
+  Emit-EmptyAndExit
+}
+
+$result = @{
+  injectSteps = @(
+    @{
+      systemMessage = @{
+        systemMessage = $msgOut
+      }
+    }
+  )
+}
+Write-Output (ConvertTo-Json -InputObject $result -Depth 6)
+exit 0

@@ -1,0 +1,18 @@
+{
+  "project-collab-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "powershell -NoProfile -NonInteractive -InputFormat Text -ExecutionPolicy Bypass -File .\\scripts\\hook.ps1",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "powershell -NoProfile -NonInteractive -InputFormat Text -ExecutionPolicy Bypass -File .\\scripts\\hook.ps1",
+        "timeout": 10
+      }
+    ]
+  }
+}

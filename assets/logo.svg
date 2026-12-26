@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="meshGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="nodeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="#0F172A" stroke="url(#meshGrad)" stroke-width="4"/>
+  <!-- Connection lines -->
+  <line x1="40" y1="44" x2="88" y2="44" stroke="url(#meshGrad)" stroke-width="4" stroke-linecap="round"/>
+  <line x1="40" y1="44" x2="64" y2="86" stroke="url(#meshGrad)" stroke-width="4" stroke-linecap="round"/>
+  <line x1="88" y1="44" x2="64" y2="86" stroke="url(#meshGrad)" stroke-width="4" stroke-linecap="round"/>
+  <!-- Center memory core -->
+  <circle cx="64" cy="58" r="10" fill="#F8FAFC" stroke="url(#meshGrad)" stroke-width="3"/>
+  <!-- Conversation nodes -->
+  <circle cx="40" cy="44" r="11" fill="url(#nodeGrad)" stroke="#F8FAFC" stroke-width="2.5"/>
+  <circle cx="88" cy="44" r="11" fill="url(#nodeGrad)" stroke="#F8FAFC" stroke-width="2.5"/>
+  <circle cx="64" cy="86" r="11" fill="url(#nodeGrad)" stroke="#F8FAFC" stroke-width="2.5"/>
+</svg>
