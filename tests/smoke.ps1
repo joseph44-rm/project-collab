@@ -67,11 +67,15 @@ try {
   $autoProj = Join-Path $testProj "auto-git-proj"
   New-Item -ItemType Directory -Force -Path $autoProj | Out-Null
   git init $autoProj | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $autoProj "README.md"), "# Awesome Auto App`nDemo readme", [System.Text.UTF8Encoding]::new($false))
+  [System.IO.File]::WriteAllText((Join-Path $autoProj "package.json"), '{"name":"awesome-auto-app","description":"Auto profile test","scripts":{"test":"jest","build":"tsc"}}', [System.Text.UTF8Encoding]::new($false))
   $resAuto = Invoke-Hook @{ conversationId = "conv-auto1111"; workspacePaths = @($autoProj); hookEventName = "SessionStart" }
   Assert-True ($null -ne $resAuto.injectSteps) "Auto-init should inject SessionStart briefing on brand new project"
   Assert-True (Test-Path -LiteralPath (Join-Path $autoProj ".agents\collab\config.json")) "Auto-init must create config.json"
-  $gitDirty = git -C $autoProj status --short
-  Assert-True (-not $gitDirty) "Auto-init .gitignore must keep git status clean (got: $gitDirty)"
+  $autoMem = Get-Content -Raw -Encoding UTF8 (Join-Path $autoProj ".agents\collab\MEMORY.md")
+  Assert-True ($autoMem -match "Awesome Auto App" -and $autoMem -match "awesome-auto-app") "Auto-init should auto-profile README and package.json into MEMORY.md"
+  $gitDirty = (git -C $autoProj status --short) -join "`n"
+  Assert-True (-not ($gitDirty -match '\.agents')) "Auto-init .gitignore must ignore .agents/collab (got: $gitDirty)"
 
   Write-Output "3. Testing collab.ps1 init, memory, decisions, tasks, locks, and messages..."
   & $collab init -Root $testProj -ProjectName "DemoProj" -ConvId "conv-aaaa1111" -Role "slides" | Out-Null

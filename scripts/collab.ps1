@@ -283,6 +283,107 @@ function Invoke-ConversationService([string]$Method, [hashtable]$Payload) {
   }
 }
 
+function Get-ProjectInitialProfile([string]$WsRoot) {
+  $bullets = New-Object System.Collections.ArrayList
+  [void]$bullets.Add("- Workspace: $WsRoot")
+
+  # Git branch (without spawning git.exe)
+  $headPath = Join-Path $WsRoot ".git\HEAD"
+  if (Test-Path -LiteralPath $headPath) {
+    try {
+      $headRaw = (Read-Utf8Text $headPath).Trim()
+      if ($headRaw -match '^ref:\s*refs/heads/(.+)$') {
+        [void]$bullets.Add("- Git Branch: $($Matches[1].Trim())")
+      }
+    } catch {}
+  }
+
+  # Top-level entries
+  $ignore = @(".git", ".agents", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target")
+  $entries = @()
+  try {
+    $items = Get-ChildItem -LiteralPath $WsRoot -ErrorAction SilentlyContinue | Where-Object { $ignore -notcontains $_.Name } | Select-Object -First 15
+    foreach ($it in $items) {
+      if ($it.PSIsContainer) { $entries += ($it.Name + "/") } else { $entries += $it.Name }
+    }
+  } catch {}
+  if ($entries.Count -gt 0) {
+    [void]$bullets.Add("- Top-level: " + ($entries -join ", "))
+  }
+
+  # README heading
+  foreach ($rf in @("README.md", "README.zh-CN.md", "readme.md")) {
+    $rp = Join-Path $WsRoot $rf
+    if (Test-Path -LiteralPath $rp) {
+      try {
+        $rLines = [System.IO.File]::ReadAllLines($rp, [System.Text.Encoding]::UTF8) | Select-Object -First 15
+        $h = $rLines | Where-Object { $_ -match '^\s*#\s+(.+)$' } | Select-Object -First 1
+        if ($h -and $h -match '^\s*#\s+(.+)$') {
+          $titleText = $Matches[1].Trim()
+          if ($titleText.Length -gt 100) { $titleText = $titleText.Substring(0, 100) + "..." }
+          [void]$bullets.Add("- README: $titleText")
+        }
+      } catch {}
+      break
+    }
+  }
+
+  # package.json
+  $pkgPath = Join-Path $WsRoot "package.json"
+  if (Test-Path -LiteralPath $pkgPath) {
+    try {
+      $pkg = Read-JsonFile $pkgPath
+      if ($pkg) {
+        $desc = if ($pkg.description) { " — $($pkg.description)" } else { "" }
+        $sc = @()
+        if ($pkg.scripts) { $sc = @($pkg.scripts.PSObject.Properties | Select-Object -First 6 | ForEach-Object { $_.Name }) }
+        $scText = if ($sc.Count -gt 0) { " | scripts: $($sc -join ', ')" } else { "" }
+        [void]$bullets.Add("- Node Package: $($pkg.name)$desc$scText")
+      }
+    } catch {}
+  }
+
+  # pyproject.toml / Cargo.toml / go.mod / plugin.json
+  $pyPath = Join-Path $WsRoot "pyproject.toml"
+  if (Test-Path -LiteralPath $pyPath) {
+    try {
+      $pyRaw = Read-Utf8Text $pyPath
+      if ($pyRaw -match '(?m)^name\s*=\s*["'']([^"'']+)["'']') {
+        [void]$bullets.Add("- Python Project: $($Matches[1])")
+      }
+    } catch {}
+  }
+  $cargoPath = Join-Path $WsRoot "Cargo.toml"
+  if (Test-Path -LiteralPath $cargoPath) {
+    try {
+      $cRaw = Read-Utf8Text $cargoPath
+      if ($cRaw -match '(?m)^name\s*=\s*["'']([^"'']+)["'']') {
+        [void]$bullets.Add("- Rust Crate: $($Matches[1])")
+      }
+    } catch {}
+  }
+  $goPath = Join-Path $WsRoot "go.mod"
+  if (Test-Path -LiteralPath $goPath) {
+    try {
+      $gLine = ([System.IO.File]::ReadAllLines($goPath, [System.Text.Encoding]::UTF8) | Select-Object -First 5 | Where-Object { $_ -match '^module\s+(.+)$' } | Select-Object -First 1)
+      if ($gLine -and $gLine -match '^module\s+(.+)$') {
+        [void]$bullets.Add("- Go Module: $($Matches[1].Trim())")
+      }
+    } catch {}
+  }
+  $plgPath = Join-Path $WsRoot "plugin.json"
+  if (Test-Path -LiteralPath $plgPath) {
+    try {
+      $plg = Read-JsonFile $plgPath
+      if ($plg -and $plg.name) {
+        [void]$bullets.Add("- Antigravity Plugin: $($plg.name)")
+      }
+    } catch {}
+  }
+
+  return ($bullets.ToArray() -join "`n")
+}
+
 $wsRoot = Resolve-WorkspaceRoot $Root
 $collabDir = Get-CollabDir $wsRoot
 $effectiveConvId = Get-EffectiveConvId $ConvId
@@ -319,13 +420,14 @@ switch ($Command.ToLowerInvariant()) {
       $memPath = Join-Path $collabDir "MEMORY.md"
       if (-not (Test-Path -LiteralPath $memPath)) {
         $pName = if ($ProjectName) { $ProjectName } else { Split-Path -Leaf $wsRoot }
+        $profileBlock = Get-ProjectInitialProfile $wsRoot
         $memInit = @"
 # Project Shared Memory ($pName)
 
 > 所有同项目对话共享此记忆。新对话启动时会自动读取；请保持简洁、高信噪比。
 
 ## Project Overview
-- Workspace: $wsRoot
+$profileBlock
 
 ## Architecture & Conventions
 - （待补充：技术栈、目录约定、代码/文档规范）
